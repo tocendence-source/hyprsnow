@@ -8,7 +8,7 @@ use khronos_egl as egl;
 use wayland_client::{protocol::wl_surface::WlSurface, Proxy};
 use wayland_egl::WlEglSurface;
 
-use crate::{config::Palette, niri::Rect, physics::Cap, physics::Sprite};
+use crate::{config::Palette, niri::Rect, physics::Cap, physics::{HolidayTint, Sprite}};
 
 type Egl = egl::DynamicInstance<egl::EGL1_4>;
 
@@ -276,12 +276,37 @@ impl Renderer {
 
             // Снежинки.
             v.clear();
+            // The normal path uses the original four-float stream and
+            // original shader. Only the short festive scene needs tint batches.
+            let mut has_tints = false;
             for s in sprites {
-                v.extend_from_slice(&[s.x, s.y, s.radius, s.alpha]);
+                if s.tint.is_none() {
+                    v.extend_from_slice(&[s.x, s.y, s.radius, s.alpha]);
+                } else {
+                    has_tints = true;
+                }
             }
-            if !sprites.is_empty() {
+            if !v.is_empty() {
                 pipeline.flakes.bind(gl, logical, palette.flake, v);
-                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, sprites.len() as i32);
+                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, (v.len() / 4) as i32);
+            }
+            if has_tints {
+                for tint in HolidayTint::ALL {
+                    v.clear();
+                    let mut amount = 0.0;
+                    for s in sprites {
+                        if let Some((kind, strength)) = s.tint {
+                            if kind == tint {
+                                amount = strength;
+                                v.extend_from_slice(&[s.x, s.y, s.radius, s.alpha]);
+                            }
+                        }
+                    }
+                    if !v.is_empty() {
+                        pipeline.flakes.bind(gl, logical, tint.color(palette.flake, amount), v);
+                        gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, (v.len() / 4) as i32);
+                    }
+                }
             }
         }
 

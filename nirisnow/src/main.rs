@@ -59,6 +59,7 @@ struct Screen {
     /// Прозрачный кадр при паузе уже отправлен.
     cleared: bool,
     waiting_frame: Option<Instant>,
+    last_frame: Option<Instant>,
     last_step: Instant,
 }
 
@@ -74,6 +75,93 @@ struct App {
     tracker: Tracker,
     mode_reported: bool,
     sprites: Vec<Sprite>,
+    holiday: HolidaySession,
+}
+
+// Dates are local calendar dates, not UTC or a recurring December rule.
+fn holiday_date(year: i32, month: i32, day: i32) -> bool {
+    (year == 2026 && month == 12 && day == 31)
+        || (year == 2027 && month == 1 && (1..=7).contains(&day))
+}
+
+fn local_holiday_date() -> bool {
+    // SAFETY: localtime_r writes into a valid tm; a null result is handled.
+    unsafe {
+        let raw = libc::time(std::ptr::null_mut());
+        if raw == -1 {
+            return false;
+        }
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+        if libc::localtime_r(&raw, tm.as_mut_ptr()).is_null() {
+            return false;
+        }
+        let tm = tm.assume_init();
+        holiday_date(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
+    }
+}
+
+struct HolidaySession {
+    played: bool,
+    preview: bool,
+    in_season: bool,
+    check_after: Instant,
+    start_after: Instant,
+    first_attempt: Option<Instant>,
+}
+
+impl HolidaySession {
+    fn new(preview: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            played: false,
+            preview,
+            in_season: false,
+            check_after: now,
+            start_after: now + Duration::from_secs_f32(4.5),
+            first_attempt: None,
+        }
+    }
+
+    fn enabled(&mut self, now: Instant, cfg: &Config) -> bool {
+        if now >= self.check_after {
+            self.in_season = self.preview || local_holiday_date();
+            self.check_after = now + Duration::from_secs(1);
+        }
+        cfg.holiday_2027 && self.in_season
+    }
+
+    fn try_start(&mut self, now: Instant, snow: &mut Snow, cfg: &Config) -> bool {
+        if self.played || now < self.start_after || !self.in_season || !cfg.holiday_2027 {
+            return false;
+        }
+        // Respect very sparse user configurations; after a short wait do not
+        // keep trying to construct invisible or illegible digits all session.
+        let first = *self.first_attempt.get_or_insert(now);
+        if now - first > Duration::from_secs(8) {
+            self.played = true;
+            return false;
+        }
+        // Reinstalled/new process caps start empty. On an output with usable
+        // roofs let normal snowfall accumulate for ~9s total, still inside
+        // the existing eligibility deadline. Preview and roofless outputs
+        // retain their earlier timing.
+        if !self.preview && now < self.start_after + Duration::from_secs_f32(4.5)
+            && snow.has_exposed_roof(cfg) {
+            return false;
+        }
+        if snow.start_holiday(cfg) {
+            // Midnight may have passed between the periodic checks. This is
+            // still before the first rendered frame, so cancellation is silent.
+            if !self.preview && !local_holiday_date() {
+                snow.cancel_holiday();
+                self.in_season = false;
+                return false;
+            }
+            self.played = true;
+            return true;
+        }
+        false
+    }
 }
 
 impl App {
@@ -116,6 +204,7 @@ impl App {
             failures: 0,
             cleared: false,
             waiting_frame: None,
+            last_frame: None,
             last_step: Instant::now(),
         });
     }
@@ -148,6 +237,9 @@ impl App {
                 eprintln!("nirisnow: {name}: fullscreen = {}", scene.fullscreen);
             }
             screen.paused = scene.fullscreen;
+            if self.niri.overview_open {
+                snow.cancel_holiday();
+            }
             screen.outlines = if self.cfg.debug_outlines {
                 scene.windows.iter().map(|w| w.rect).collect()
             } else {
@@ -172,10 +264,15 @@ impl App {
     fn tick(&mut self, qh: &QueueHandle<Self>) {
         let now = Instant::now();
         let palette = self.cfg.palette();
+        let holiday_enabled = self.holiday.enabled(now, &self.cfg);
+        let scene_ready = !self.niri.workspaces.is_empty() && !self.niri.overview_open;
         for screen in &mut self.screens {
             let (Some(size), Some(snow)) = (screen.size, screen.snow.as_mut()) else {
                 continue;
             };
+            if !holiday_enabled || screen.paused || self.niri.overview_open {
+                snow.cancel_holiday();
+            }
             // Ждём, пока композитор попросит следующий кадр. Таймаут — на случай,
             // если callback потерялся (например, после выключения монитора).
             if screen
@@ -183,6 +280,13 @@ impl App {
                 .is_some_and(|t| now - t < Duration::from_secs(1))
             {
                 continue;
+            }
+            // A lost frame callback may mean an inactive/off display. Do not
+            // play on it and do not resume a partly seen animation on wake.
+            let frame_live = screen.waiting_frame.is_none()
+                && screen.last_frame.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500));
+            if screen.waiting_frame.is_some() {
+                snow.cancel_holiday();
             }
             if screen.paused && screen.cleared {
                 continue;
@@ -210,6 +314,17 @@ impl App {
                 self.sprites.clear();
             } else {
                 snow.step(dt, &self.cfg);
+                // A newly configured monitor may not have an active workspace
+                // in the IPC snapshot yet. Never play on that placeholder.
+                if holiday_enabled && scene_ready && frame_live && !self.holiday.played {
+                    let eligible_output = self.outputs.info(&screen.output)
+                        .and_then(|info| info.name)
+                        .is_some_and(|name| self.niri.workspaces.values().any(|ws|
+                            ws.is_active && ws.output.as_deref() == Some(name.as_str())));
+                    if eligible_output {
+                        self.holiday.try_start(now, snow, &self.cfg);
+                    }
+                }
                 snow.sprites(&mut self.sprites);
                 caps.extend(snow.caps.values());
             }
@@ -262,6 +377,12 @@ impl CompositorHandler for App {
         factor: i32,
     ) {
         if let Some(screen) = self.screen_of(surface) {
+            if screen.scale != factor.max(1) {
+                if let Some(snow) = &mut screen.snow {
+                    snow.cancel_holiday();
+                }
+                screen.last_frame = None;
+            }
             screen.scale = factor.max(1);
             screen.cleared = false;
         }
@@ -276,6 +397,7 @@ impl CompositorHandler for App {
     ) {
         if let Some(screen) = self.screen_of(surface) {
             screen.waiting_frame = None;
+            screen.last_frame = Some(Instant::now());
         }
     }
 
@@ -367,6 +489,7 @@ impl LayerShellHandler for App {
             screen.size = Some((w, h));
             screen.snow = Some(Snow::new(w as f32, h as f32, &self.cfg, fastrand::u64(..)));
             screen.cleared = false;
+            screen.last_frame = None;
             self.refresh_scenes();
         }
     }
@@ -425,7 +548,7 @@ fn check(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn run(cfg: Config) -> Result<()> {
+fn run(cfg: Config, preview: bool) -> Result<()> {
     let conn = Connection::connect_to_env().context("нет Wayland-сессии")?;
     let (globals, queue) = registry_queue_init(&conn)?;
     let qh = queue.handle();
@@ -444,6 +567,7 @@ fn run(cfg: Config) -> Result<()> {
         tracker: Tracker::default(),
         mode_reported: false,
         sprites: Vec::new(),
+        holiday: HolidaySession::new(preview),
         cfg,
     };
 
@@ -507,12 +631,16 @@ fn log_to_file_unless_tty() {
 }
 
 fn main() -> Result<()> {
-    let arg = std::env::args().nth(1);
+    let mut args = std::env::args().skip(1);
+    let arg = args.next();
+    if let Some(other) = args.next() {
+        anyhow::bail!("неизвестный аргумент {other}, см. --help");
+    }
     match arg.as_deref() {
-        None => {
+        None | Some("--preview-new-year") => {
             log_to_file_unless_tty();
             eprintln!("nirisnow: запуск, pid {}", std::process::id());
-            let result = run(Config::load()?);
+            let result = run(Config::load()?, arg.as_deref() == Some("--preview-new-year"));
             if let Err(e) = &result {
                 eprintln!("nirisnow: аварийное завершение: {e:#}");
             }
@@ -522,12 +650,60 @@ fn main() -> Result<()> {
         Some("--help" | "-h") => {
             println!(
                 "nirisnow — снег для niri\n\n  nirisnow          запустить\n  \
-                 nirisnow --check  показать, какие окна и где программа видит\n\n\
+                 nirisnow --check  показать, какие окна и где программа видит\n  \
+                 nirisnow --preview-new-year  однократное новогоднее поздравление для проверки\n\n\
                  Конфиг: {}",
                 Config::path()?.display()
             );
             Ok(())
         }
         Some(other) => anyhow::bail!("неизвестный аргумент {other}, см. --help"),
+    }
+}
+
+#[cfg(test)]
+mod holiday_tests {
+    use super::*;
+
+    #[test]
+    fn date_window_is_local_inclusive_and_not_annual() {
+        for date in [(2026, 12, 31), (2027, 1, 1), (2027, 1, 7)] {
+            assert!(holiday_date(date.0, date.1, date.2));
+        }
+        for date in [(2026, 12, 30), (2027, 1, 8), (2027, 1, 0), (2027, 12, 31), (2028, 1, 1), (2026, 1, 1)] {
+            assert!(!holiday_date(date.0, date.1, date.2));
+        }
+    }
+
+    #[test]
+    fn session_gate_does_not_rearm_on_resize_or_another_output() {
+        let cfg = Config::default();
+        let mut session = HolidaySession::new(true);
+        let now = session.start_after;
+        let mut first = Snow::new(800.0, 600.0, &cfg, 1);
+        let mut resized = Snow::new(1440.0, 900.0, &cfg, 2);
+        assert!(session.enabled(now, &cfg));
+        assert!(session.try_start(now, &mut first, &cfg));
+        first.cancel_holiday();
+        assert!(!session.try_start(now + Duration::from_secs(6), &mut resized, &cfg));
+    }
+
+    #[test]
+    fn session_skips_sparse_output_and_preview_honors_disable() {
+        let sparse = Config { flake_count: 0, ..Config::default() };
+        let mut session = HolidaySession::new(true);
+        let now = session.start_after;
+        let mut snow = Snow::new(800.0, 600.0, &sparse, 1);
+        assert!(session.enabled(now, &sparse));
+        assert!(!session.try_start(now, &mut snow, &sparse));
+        assert!(!session.try_start(now + Duration::from_secs(9), &mut snow, &sparse));
+        let cfg = Config::default();
+        let mut enough = Snow::new(800.0, 600.0, &cfg, 2);
+        assert!(!session.try_start(now + Duration::from_secs(10), &mut enough, &cfg));
+        let cfg = Config { holiday_2027: false, ..Config::default() };
+        let mut disabled = HolidaySession::new(true);
+        let now = disabled.start_after;
+        assert!(!disabled.enabled(now, &cfg));
+        assert!(!disabled.try_start(now, &mut enough, &cfg));
     }
 }

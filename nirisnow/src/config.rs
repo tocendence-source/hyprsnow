@@ -22,6 +22,9 @@ icicles = true             # сосульки под окнами, на кото
 icicle_max_len = 12.0      # макс. длина сосулек, px (дальше ограничена местом под окном)
 corner_radius = 12.0       # радиус скругления окон в niri: шапка сходит на нет к углам
 debug_outlines = false     # true = красные рамки там, где программа «видит» окна
+holiday_2027 = true       # короткое новогоднее поздравление 31.12–07.01
+holiday_fireworks = true  # тихие снежные искры рядом с цифрами
+holiday_interaction = true # движение окна рядом с цифрами мягко рассеивает снежинки
 
 # Нужно ТОЛЬКО для релизного niri (26.04 и старее), который не отдаёт позиции тайловых окон.
 # Значения должны совпадать с вашим config.kdl, иначе шапки будут стоять мимо окон.
@@ -61,6 +64,9 @@ pub struct Config {
     pub icicle_max_len: f32,
     pub corner_radius: f32,
     pub debug_outlines: bool,
+    pub holiday_2027: bool,
+    pub holiday_fireworks: bool,
+    pub holiday_interaction: bool,
     pub layout: LayoutConfig,
 }
 
@@ -93,6 +99,9 @@ impl Default for Config {
             icicle_max_len: 12.0,
             corner_radius: 12.0,
             debug_outlines: false,
+            holiday_2027: true,
+            holiday_fireworks: true,
+            holiday_interaction: true,
             layout: LayoutConfig::default(),
         }
     }
@@ -208,5 +217,13 @@ mod tests {
     fn bad_color_is_rejected() {
         assert!(Config::parse("snow_color = \"#zzzzzz\"").is_err());
         assert!(Config::parse("snow_color = \"ффф\"").is_err());
+    }
+
+    #[test]
+    fn old_configs_keep_holiday_defaults_and_flags_can_disable_it() {
+        let old = Config::parse("flake_count = 120").unwrap();
+        assert!(old.holiday_2027 && old.holiday_fireworks && old.holiday_interaction);
+        let disabled = Config::parse("holiday_2027 = false\nholiday_fireworks = false\nholiday_interaction = false").unwrap();
+        assert!(!disabled.holiday_2027 && !disabled.holiday_fireworks && !disabled.holiday_interaction);
     }
 }
