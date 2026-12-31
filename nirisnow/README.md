@@ -47,6 +47,22 @@
 или изменили, сосульки обламываются и падают вместе со снегом. Длина ограничена
 свободным местом под окном до низа экрана. Отключить: `icicles = false`.
 
+## Новый год 2027
+
+С 31 декабря 2026 по 7 января 2027 включительно, по местному времени, все видимые летящие снежинки одного активного монитора закручиваются в вихрь, складываются в ледяные цифры **2027** и рассыпаются обратно в снег. Если рядом есть свободное место, взлетают маленькие голубые, золотистые и розовые салюты с короткими шлейфами, без звука. Анимация длится около 12 секунд и показывается не более одного раза за запуск, только когда достаточно снежинок. Снег на открытых верхних границах окон тоже поднимается в цифры; часть возвращается на доступные границы при распаде цифр, оставшийся снег падает как обычно. Закрытые сугробы, сосульки и другие мониторы не затрагиваются. В полноэкранном режиме и обзоре рабочих пространств поздравление не показывается. Клики проходят сквозь снег. Если окно движется рядом с цифрами, снежинки расходятся волной и собираются снова. Курсор Niri не отслеживается.
+
+Параметры в `~/.config/nirisnow/config.toml` (применяются после перезапуска):
+
+~~~toml
+holiday_2027 = true       # false: отключить поздравление
+holiday_fireworks = true  # false: оставить только цифры, без салюта
+holiday_interaction = true # false: отключить реакцию на движение окон
+~~~
+
+Для просмотра вне праздничных дат запусти `hyprsnow --preview-new-year` в отдельном сеансе Niri, где Hyprsnow ещё не запущен. Параметр `holiday_2027` должен быть включён.
+
+**English:** All visible airborne flakes swirl into crystalline **2027** for a roughly 12-second greeting, at most once per instance on one active output, from December 31, 2026 to January 7, 2027 inclusive (local time). Space permitting, little ice, champagne and rose fireworks rise on short comet trails without sound. Exposed settled snow joins the scene as weighted crystals of real snow; some lands back on accessible window tops as the digits disperse. Covered caps, icicles and other outputs are unaffected. Nearby window movement makes the crystals ripple and reform; no pointer tracking is used. The overlay remains click-through and respects fullscreen and overview pause. Disable the greeting, fireworks or interaction with the TOML settings above; restart to apply changes.
+
 ## Развёрнутые окна
 
 Окна на всю ширину рабочей области (Win+F, `maximize-column`, `maximize-window-to-edges`)
