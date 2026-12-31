@@ -1,5 +1,5 @@
 pkgname=hyprsnow-interactive-git
-pkgver=0.2.0.r0.g0000000
+pkgver=0.2.1.r0.g0000000
 pkgrel=1
 pkgdesc="Interactive Hyprland snowdrifts and a Wayland snowfall overlay"
 arch=('x86_64' 'aarch64')
@@ -13,7 +13,7 @@ sha256sums=('SKIP')
 
 pkgver() {
     cd hyprsnow
-    printf '0.2.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+    printf '0.2.1.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
 build() {
