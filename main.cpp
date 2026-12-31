@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -64,6 +65,9 @@ struct Config {
     int maxParticles = 12000;
     int fps = 60;
     bool mouse = true;
+    bool holiday2027 = true;    // short, date-gated New Year animation (no input capture)
+    bool holidayFireworks = true;
+    bool holidayInteraction = true;
     // Новогодние и физические опции
     bool icicles = true;       // полупрозрачные сосульки вдоль скруглённых краёв окон
     float icicleMaxLen = 22.f; // макс. длина сосульки, px
@@ -132,6 +136,9 @@ static Config parseConfig(std::istream& f) {
         else if (k == "max_particles") c.maxParticles = std::clamp(atoi(v.c_str()), 200, 50000);
         else if (k == "fps") c.fps = std::clamp(atoi(v.c_str()), 30, 240);
         else if (k == "mouse") c.mouse = parseBool(v);
+        else if (k == "holiday_2027") c.holiday2027 = parseBool(v);
+        else if (k == "holiday_fireworks") c.holidayFireworks = parseBool(v);
+        else if (k == "holiday_interaction") c.holidayInteraction = parseBool(v);
         else if (k == "icicles") c.icicles = parseBool(v);
         else if (k == "icicle_max_len") c.icicleMaxLen = clampf(fv, 6, 60);
         else if (k == "drift") c.drift = clampf(fv, 0, 2.5f);
@@ -333,6 +340,7 @@ struct Particle {
     float ignore = 0;
     float spin = 0;      // угловая скорость (для вращения комков/осколков)
     float breakIn = 0;   // > 0: пласт распадётся в воздухе на более мелкие куски + пыль
+    bool seasonalCap = false; // only weighted V4 cap packets
 };
 
 struct Sim {
@@ -350,6 +358,66 @@ struct Sim {
     float tanRepose() const { return std::tan(cfg.reposeDeg * 3.14159265f / 180.f); }
 };
 static Sim S;
+
+// A small, temporary group drawn with the same premultiplied snowfall shader.
+// Own the flakes independently while they are guided; their original mass,
+// radius, phase and layer are retained. Never keep indices into S.ps across a
+// simulation step: normal physics swaps/erases particles and may reallocate.
+struct HolidayVec { float x = 0, y = 0; };
+struct HolidayRect { float x = 0, y = 0, w = 0, h = 0; };
+constexpr float HOLIDAY_LIFT_END = .7f, HOLIDAY_FORM_END = 4.1f;
+constexpr float HOLIDAY_HOLD_END = 8.1f, HOLIDAY_END = 11.6f;
+struct HolidayFlake {
+    Particle p;
+    HolidayVec from, lift, c1, c2, target, release, releaseV, drift, driftV;
+    float delay = 0, phase = 0, sn = 0, cs = 0, peelDelay = 0, lastImpulse = -10;
+    float targetSize = 4, targetAlpha = .8f, targetTint = .5f;
+    bool hero = false;
+    int capPacket = -1;
+    bool land = false;
+    HolidayVec landing;
+    bool releaseStarted = false;
+};
+struct HolidaySpark { HolidayVec from, v; float born, life, radius, phase, tint; };
+struct HolidayComet { HolidayVec from, to; HolidayRect envelope; float born, tint; };
+struct HolidayCapDebit { float localX, mass; };
+struct HolidayCapPacket {
+    std::string window;
+    HolidayVec source;
+    float sourceLocalX = 0.f;
+    float sourceOrigin = 0.f, sourceY = 0.f, sourceWidth = 0.f;
+    size_t sourceCells = 0;
+    std::vector<HolidayCapDebit> debits;
+};
+struct HolidaySeed { Particle p; int capPacket = -1; };
+struct HolidayCapVisual { float origin,y,w; std::vector<float> heights; };
+constexpr float HOLIDAY_COMET_TIME = .22f;
+constexpr float HOLIDAY_BLOOM_TIME = .98f;
+constexpr int HOLIDAY_SPARK_MAX = 96;
+constexpr int HOLIDAY_FIREWORK_VERTEX_MAX = HOLIDAY_SPARK_MAX * 3 + 15;
+struct HolidayScene {
+    bool allowed = false, preview = false, played = false;
+    int bursts = 0, gestureCount = 0;
+    float lastGesture = -10;
+    double nextTry = 0, nextDateCheck = 0, eligibleSince = -1;
+    bool dateActive = false;
+    float age = 0;
+    int startBudget = 0;
+    size_t startCount = 0, releasedCount = 0;
+    size_t airborneCount = 0, capPacketCount = 0;
+    double capLiftedMass = 0, capLandedMass = 0, capRefundedMass = 0;
+    std::string output, window, workspace, specialWorkspace;
+    HolidayRect monitor, box, anchor;
+    std::vector<std::string> originalOverlaps;
+    std::vector<HolidayFlake> flakes;
+    std::vector<HolidaySpark> sparks;
+    std::vector<HolidayComet> comets;
+    std::vector<HolidayCapPacket> capPackets;
+    std::unordered_map<std::string,HolidayCapVisual> capVisuals;
+    bool running() const { return !flakes.empty(); }
+    int reserved() const { return (int)flakes.size(); }
+};
+static HolidayScene H27;
 
 static void recomputeWorldBounds() {
     if (S.mons.empty()) return;
@@ -421,19 +489,21 @@ static float icicleWorldX(const Win& w, const Icicle& ic) {
 }
 
 static void pushParticle(const Particle& p, bool priority = false) {
-    if ((int)S.ps.size() < cfg.maxParticles) { S.ps.push_back(p); return; }
+    // Guided flakes still count against the same particle budget.
+    int available = std::max(0, cfg.maxParticles - H27.reserved());
+    if ((int)S.ps.size() < available) { S.ps.push_back(p); return; }
     if (!priority || S.ps.empty()) return;
     // Приоритетная вставка (обрушение/рывок окна): сначала вытесняем дальние хлопья, затем пыль/любые хлопья
     for (int tries = 0; tries < 24; ++tries) {
         size_t idx = rng() % S.ps.size();
-        if (S.ps[idx].type == FLAKE && S.ps[idx].layer == 0) { S.ps[idx] = p; return; }
+        if (!S.ps[idx].seasonalCap && S.ps[idx].type == FLAKE && S.ps[idx].layer == 0) { S.ps[idx] = p; return; }
     }
     for (int tries = 0; tries < 24; ++tries) {
         size_t idx = rng() % S.ps.size();
-        if (S.ps[idx].type == FLAKE || S.ps[idx].type == DUST) { S.ps[idx] = p; return; }
+        if (!S.ps[idx].seasonalCap && (S.ps[idx].type == FLAKE || S.ps[idx].type == DUST)) { S.ps[idx] = p; return; }
     }
     // Временный запас для широких окон при закрытии — гарантированно без обрезки правого края
-    if ((int)S.ps.size() < cfg.maxParticles + 1500) S.ps.push_back(p);
+    if ((int)S.ps.size() < std::max(0,cfg.maxParticles+1500-H27.reserved())) S.ps.push_back(p);
 }
 
 static void emitDustPuff(float x, float y, float vx, float vy, int count, float spread, float ignore = 0.f) {
@@ -499,6 +569,663 @@ static bool occluded(const Win* w, float x, float y) {
         if (x >= o->x && x < o->x + o->w && y >= o->y - 0.5f && y < o->y + o->h) return true;
     }
     return false;
+}
+
+// ============================================================ New Year 2027
+// The calendar is local civil time, not simulation time or a yearly recurrence.
+static bool holidayDate(int year, int month, int day) {
+    return (year == 2026 && month == 12 && day == 31) ||
+           (year == 2027 && month == 1 && day >= 1 && day <= 7);
+}
+static bool holidayDateNow() {
+    std::time_t t = std::time(nullptr);
+    std::tm local{};
+    return localtime_r(&t, &local) && holidayDate(local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
+}
+static HolidayRect holidayMonitorRect(const Mon& m) { return {m.x, m.y, m.w, m.h}; }
+static bool holidayContains(const HolidayRect& r, float x, float y) {
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+static bool holidayIntersects(const HolidayRect& a, const HolidayRect& b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+static bool holidayClearBox(const HolidayRect& b) {
+    for (const auto& l : S.layers)
+        if (holidayIntersects(b, {l.x, l.y, l.w, l.h})) return false;
+    return true;
+}
+static float holidayCapGap(const Win& w) {
+    // Keep clear of the actual (and potential next few seconds') bright cap.
+    float peak = 0.f;
+    for (float h : w.h_) peak = std::max(peak, h);
+    return std::max(24.f, std::min(cfg.maxCap + 11.f, std::max(38.f, peak + 22.f)));
+}
+static bool holidayCapClearBox(const HolidayRect& b) {
+    for (const auto* w : S.ztop) if (w->active) {
+        // Include rounded corner descent, but keep the content beneath it
+        // available instead of throwing a giant numeral across a bright cap.
+        float upper = holidayCapGap(*w), lower = std::min(S.rounding, w->h * .5f) + 9.f;
+        if (holidayIntersects(b, {w->x, w->y-upper, w->w, upper+lower})) return false;
+    }
+    return true;
+}
+static const Mon* holidayFindMonitor(const std::string& name) {
+    for (const auto& m : S.mons) if (m.name == name) return &m;
+    return nullptr;
+}
+static const Mon* holidayChooseMonitor() {
+    // Unlike some legacy snowfall helpers, test both axes: vertically stacked
+    // and negative-coordinate outputs must not share a festive region.
+    if (cfg.mouse && S.cursorValid) for (const auto& m : S.mons)
+        if (m.active() && holidayContains(holidayMonitorRect(m), S.cx, S.cy)) return &m;
+    for (const Win* w : S.ztop) for (const auto& m : S.mons)
+        if (w->active && m.active() && holidayContains(holidayMonitorRect(m), w->x + w->w * 0.5f, w->y + w->h * 0.5f)) return &m;
+    for (const auto& m : S.mons) if (m.active()) return &m;
+    return nullptr;
+}
+static HolidayRect holidayTargetBox(const Mon& m, const Win*& anchor) {
+    anchor = nullptr;
+    constexpr float aspect = 4.85f;
+    const float left = m.x + 20, right = m.x + m.w - 20;
+    const float top = m.y + m.topMargin + 20, bottom = m.y + m.h - 20;
+    const float anchorTop = m.y + m.topMargin + 10;
+    float width = std::min({1050.f, m.w * 0.62f, m.h * .23f * aspect, (bottom - top) * .36f * aspect});
+    if (width < 104.f) return {};
+    const HolidayRect screen = holidayMonitorRect(m);
+    // Place above a visible window when possible. Prefer a genuinely open
+    // strip above the window, rather than laying a banner across its content.
+    for (auto* w : S.ztop) {
+        if (!w->active || !holidayContains(screen, w->x + w->w * 0.5f, w->y + w->h * 0.5f)) continue;
+        float x0 = std::max(left, w->x), x1 = std::min(right, w->x + w->w);
+        // Prefer a broad, slightly shallower title in the clean strip over
+        // a window. The existing bright cap is never allowed to strike through
+        // the digits just to maximize their size.
+        float gap = holidayCapGap(*w) + 1.f;
+        float y1 = std::min(bottom, w->y - gap);
+        float ww = std::min({width, x1 - x0, (y1 - anchorTop) * 6.15f});
+        if (ww < width * .68f) continue;
+        float hh = std::min(ww / aspect, y1 - anchorTop);
+        HolidayRect b{x0 + (x1 - x0 - ww) * 0.5f, y1 - hh, ww, hh};
+        if (!holidayClearBox(b) || !holidayCapClearBox(b)) continue;
+        bool occupied = false;
+        for (const auto* other : S.ztop) {
+            if (other != w && other->active && holidayIntersects(b, {other->x, other->y, other->w, other->h})) { occupied = true; break; }
+        }
+        if (occupied) continue;
+        anchor = w;
+        return b;
+    }
+    // Tiled windows often leave no gap: the modest transparent numeral group
+    // sits near the top, not screen center, and never covers a shell layer.
+    for (float factor : {1.f, .86f, .72f, .60f}) {
+        float ww = width * factor, height = ww / aspect;
+        if (ww < 104.f || height > bottom-top) continue;
+        std::vector<float> rows;
+        for (float fy : {.025f,.10f,.22f,.34f}) rows.push_back(top + (bottom-top-height)*fy);
+        // A near-fullscreen/top-tiled window may have no free strip above
+        // it: explicitly try the upper content area below its titlebar cap.
+        for (const auto* w : S.ztop) if (w->active) {
+            if (w->x + w->w < left || w->x > right) continue;
+            float y = w->y + std::min(S.rounding, w->h*.5f) + 12.f;
+            if (y >= top && y + height <= bottom && y < m.y + m.h*.43f) rows.push_back(y);
+        }
+        std::sort(rows.begin(), rows.end());
+        for (float y : rows) for (float fx : {.5f,.28f,.72f}) {
+            HolidayRect b{clampf(m.x + m.w*fx - ww*.5f,left,right-ww), y, ww, height};
+            if (holidayClearBox(b) && holidayCapClearBox(b)) return b;
+        }
+    }
+    return {};
+}
+static HolidayVec holidayMix(HolidayVec a, HolidayVec b, float u) {
+    return {a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u};
+}
+static void holidayCubic(std::vector<HolidayVec>& path, HolidayVec a, HolidayVec b, HolidayVec c, HolidayVec d) {
+    if (path.empty()) path.push_back(a);
+    for (int i = 1; i <= 24; ++i) {
+        float u = i / 24.f;
+        path.push_back(holidayMix(holidayMix(holidayMix(a, b, u), holidayMix(b, c, u), u),
+                                  holidayMix(holidayMix(b, c, u), holidayMix(c, d, u), u), u));
+    }
+}
+struct HolidaySegment { HolidayVec a, b; float length; };
+struct HolidayTarget { float x, y, light, grain; bool hero; };
+static std::vector<HolidayTarget> holidayTargets(const HolidayRect& b, int count) {
+    // Hand-drawn rounded monoline digits. Sample real stroke arc length (not
+    // just uniform Bezier t or a block font); no connecting segments between
+    // glyphs. The same existing flakes then form a legible, airy numerogram.
+    std::vector<HolidaySegment> segments;
+    float total = 0;
+    for (int digit = 0; digit < 4; ++digit) {
+        std::vector<HolidayVec> p;
+        if (digit == 1) { // 0
+            holidayCubic(p, {.50f,.06f}, {.91f,.06f}, {.94f,.30f}, {.94f,.50f});
+            holidayCubic(p, {.94f,.50f}, {.94f,.77f}, {.86f,.94f}, {.50f,.94f});
+            holidayCubic(p, {.50f,.94f}, {.13f,.94f}, {.06f,.77f}, {.06f,.50f});
+            holidayCubic(p, {.06f,.50f}, {.06f,.23f}, {.14f,.06f}, {.50f,.06f});
+        } else if (digit == 3) { // 7
+            p = {{.05f,.08f}, {.94f,.08f}, {.40f,.94f}};
+        } else { // 2
+            holidayCubic(p, {.08f,.26f}, {.15f,-.02f}, {.91f,-.03f}, {.91f,.28f});
+            holidayCubic(p, {.91f,.28f}, {.91f,.54f}, {.26f,.62f}, {.10f,.93f});
+            p.push_back({.94f,.93f});
+        }
+        float step = b.w / 4.f;
+        auto world = [&](HolidayVec v) { return HolidayVec{b.x + step * (digit + .12f + .76f * v.x), b.y + b.h * (.10f + .80f * v.y)}; };
+        for (size_t j = 1; j < p.size(); ++j) {
+            HolidayVec a = world(p[j - 1]), z = world(p[j]);
+            float len = std::hypot(z.x - a.x, z.y - a.y);
+            if (len > 0.001f) { segments.push_back({a, z, len}); total += len; }
+        }
+    }
+    std::vector<HolidayTarget> out;
+    if (count <= 0 || segments.empty()) return out;
+    out.reserve(count);
+    size_t j = 0;
+    float at = 0;
+    const float halfStroke = clampf(std::sqrt(count / 400.f) * .047f * b.h, .024f * b.h, .10f * b.h);
+    for (int i = 0; i < count; ++i) {
+        float d = (i + 0.5f) * total / count;
+        while (j + 1 < segments.size() && at + segments[j].length < d) at += segments[j++].length;
+        const auto& s = segments[j];
+        float u = clampf((d - at) / s.length, 0.f, 1.f);
+        HolidayVec v = holidayMix(s.a, s.b, u);
+        // Golden-angle stratification gives dense, rounded snow strokes with
+        // lighter ragged edges. Every original flake gets a target; density
+        // changes stroke thickness rather than stacking excess on one pixel.
+        float cross = std::sin(i * 2.39996323f);
+        float grain = std::copysign(std::pow(std::fabs(cross), 1.45f), cross) * halfStroke;
+        float along = std::cos(i * 1.32471796f) * std::min(2.2f, halfStroke * .14f);
+        v.x += ((s.b.x - s.a.x) * along - (s.b.y - s.a.y) * grain) / s.length;
+        v.y += ((s.b.y - s.a.y) * along + (s.b.x - s.a.x) * grain) / s.length;
+        v.x = clampf(v.x, b.x + 1.f, b.x + b.w - 1.f);
+        v.y = clampf(v.y, b.y + 1.f, b.y + b.h - 1.f);
+        // Cross-normal daylight: the raised upper-left edge catches a
+        // continuous key light along the curves; the lower-right edge has
+        // frosted blue depth. Reserve a few evenly spaced larger crystals.
+        float ox = -(s.b.y-s.a.y)*grain/s.length, oy = (s.b.x-s.a.x)*grain/s.length;
+        float light = .5f - (.58f*ox+.82f*oy)/std::max(2.f,halfStroke)*.45f;
+        float edge = std::fabs(grain)/std::max(halfStroke,.001f);
+        int heroCount = std::min(28,std::max(4,count/75));
+        bool hero = (int)((i+1LL)*heroCount/count) != (int)(i*(long long)heroCount/count);
+        out.push_back({v.x,v.y,clampf(light,0.f,1.f),edge,hero});
+    }
+    return out;
+}
+static bool holidayVisibleFlake(const Particle& p, const HolidayRect& rect) {
+    // Identical center-based visibility criterion to the normal renderer on
+    // this output, including uncovered top-strip gaps.
+    return p.type == FLAKE && p.life > 0.f && std::isfinite(p.x) && std::isfinite(p.y) &&
+           holidayContains(rect, p.x, p.y) && !occludedByLayer(p.x, p.y);
+}
+static HolidayVec holidayClampPoint(HolidayVec p, const HolidayRect& m) {
+    return {clampf(p.x, m.x + 2.f, m.x + m.w - 2.f), clampf(p.y, m.y + 2.f, m.y + m.h - 2.f)};
+}
+// Heightfield mass is area (logical px²). Each packet represents the
+// actual exposed cap columns that were removed, never a synthetic snow mass.
+static bool holidayCapCell(const Win& w, size_t i, const Mon& m) {
+    if (i>=w.h_.size() || i>=w.base.size() || !std::isfinite(w.h_[i]) || w.h_[i]<=.05f) return false;
+    float x=w.origin+(i+.5f)*CELL,y=w.base[i]-w.h_[i];
+    return holidayContains(holidayMonitorRect(m),x,y) && !occluded(&w,x,y) && !occludedByLayer(x,y);
+}
+static size_t holidayCapCellCount(const Mon& m) {
+    size_t cells=0;
+    for(const auto* w:S.ztop) if(w->active) for(size_t i=0;i<w->h_.size();++i)
+        if(holidayCapCell(*w,i,m))++cells;
+    return cells;
+}
+static void holidayHarvestCaps(const Mon& m, int slots, std::vector<HolidaySeed>& seeds) {
+    if(slots<=0)return;
+    size_t cells=holidayCapCellCount(m);
+    if(!cells)return;
+    // Coalesce neighboring visible columns to stay within the existing
+    // priority allocation. Complete exposed columns are lifted, hidden and
+    // neighboring-display cells untouched. Gaps don't create artificial mass.
+    size_t remainingWindows=0;
+    for(const auto* w:S.ztop) if(w->active) {
+        for(size_t i=0;i<w->h_.size();++i) if(holidayCapCell(*w,i,m)){++remainingWindows;break;}
+    }
+    for(auto* w:S.ztop) if(w->active) {
+        std::vector<size_t> exposed;
+        for(size_t i=0;i<w->h_.size();++i) if(holidayCapCell(*w,i,m))exposed.push_back(i);
+        if(exposed.empty())continue;
+        int keep=(int)std::min<size_t>(remainingWindows-1,std::max(0,slots-1));
+        int allot=std::min(slots-keep,std::max(1,(int)((size_t)slots*exposed.size()/cells)));
+        allot=std::min(allot,(int)exposed.size());
+        auto& visual=H27.capVisuals[w->addr];
+        visual={w->origin,w->y,w->w,std::vector<float>(w->h_.size(),0.f)};
+        for(int group=0;group<allot;++group,--slots) {
+            size_t at=exposed.size()*group/allot,end=exposed.size()*(group+1)/allot;
+            const size_t rep=exposed[at+(end-at)/2];
+            float x=w->origin+(rep+.5f)*CELL,y=w->base[rep]-w->h_[rep];
+            HolidayCapPacket packet; packet.window=w->addr;packet.source={x,y};packet.sourceLocalX=x-w->origin;
+            packet.sourceOrigin=w->origin;packet.sourceY=w->y;packet.sourceWidth=w->w;packet.sourceCells=w->h_.size();
+            float mass=0.f;
+            for(size_t j=at;j<end;++j) {
+                size_t i=exposed[j]; float before=w->h_[i];
+                // The full visible height moves as weighted flakes. The
+                // minimum omitted .05px is an imperceptible numerical residue.
+                w->h_[i]=0.f;
+                visual.heights[i]=before;
+                float take=before*CELL; mass+=take;
+                packet.debits.push_back({(i+.5f)*CELL,take});
+            }
+            if(mass<=0.f)continue;
+            float phase=std::fmod((float)H27.capPackets.size()*2.39996323f+1.1f,6.2831853f);
+            float radius=clampf(std::sqrt(mass/3.14159f)*.68f,1.15f,3.2f);
+            Particle p{x,y,0.f,28.f,radius,mass,phase,1.f,FLAKE,1};p.seasonalCap=true;
+            seeds.push_back({p,(int)H27.capPackets.size()});
+            H27.capLiftedMass+=mass;H27.capPackets.push_back(std::move(packet));
+        }
+        cells-=exposed.size();--remainingWindows;
+        if(slots<=0||!cells)break;
+    }
+}
+static Win* holidayPacketWindow(const HolidayCapPacket& packet) {
+    auto it=S.wins.find(packet.window);
+    if(it!=S.wins.end())return it->second.get();
+    for(auto* w:S.ztop)if(w->addr==packet.window)return w;
+    return nullptr;
+}
+static bool holidayCapSurface(const Win& w,size_t i,const Mon& m,float& x,float& y,bool exposed) {
+    if(i>=w.h_.size()||i>=w.base.size())return false;
+    x=w.origin+(i+.5f)*CELL;y=w.base[i]-w.h_[i];
+    if(!std::isfinite(y)||!holidayContains(holidayMonitorRect(m),x,y))return false;
+    return !exposed || (w.active&&!occluded(&w,x,y));
+}
+// Return exactly the accepted heightfield area; never use the ordinary
+// deposit() here, whose saturation deliberately discards overflow.
+static float holidayDepositArea(Win& w,size_t i,const Mon& m,float mass,bool exposed) {
+    float x,y;
+    if(!holidayCapSurface(w,i,m,x,y,exposed)||mass<=0.f)return 0.f;
+    float limit=std::min(cfg.maxCap,std::max(0.f,w.base[i]-(m.y+m.topMargin)));
+    float add=std::min(mass/CELL,std::max(0.f,limit-w.h_[i]));
+    float old=w.h_[i];w.h_[i]+=add;
+    return (w.h_[i]-old)*CELL;
+}
+static float holidayRefundCap(HolidayFlake& f) {
+    if(f.capPacket<0||f.capPacket>=(int)H27.capPackets.size())return 0.f;
+    const Mon* m=holidayFindMonitor(H27.output);
+    if(!m)return 0.f;
+    const auto& packet=H27.capPackets[f.capPacket];
+    Win* w=holidayPacketWindow(packet);if(!w)return 0.f;
+    if(std::fabs(w->origin-packet.sourceOrigin)>.1f||std::fabs(w->y-packet.sourceY)>.1f||
+       std::fabs(w->w-packet.sourceWidth)>.1f||w->h_.size()!=packet.sourceCells)return 0.f;
+    float restored=0.f;
+    for(const auto& debit:packet.debits) {
+        size_t i=(size_t)(debit.localX/CELL);
+        restored+=holidayDepositArea(*w,i,*m,std::min(debit.mass,std::max(0.f,f.p.m-restored)),false);
+    }
+    f.p.m=std::max(0.f,f.p.m-restored);H27.capRefundedMass+=restored;
+    return restored;
+}
+static bool holidayFindLanding(const HolidayFlake& f,HolidayVec& destination) {
+    if(f.capPacket<0||f.capPacket>=(int)H27.capPackets.size()||f.capPacket%5>=3)return false;
+    const Mon* m=holidayFindMonitor(H27.output);
+    if(!m||!m->active())return false;
+    const auto& packet=H27.capPackets[f.capPacket];
+    Win* w=holidayPacketWindow(packet);if(!w||!w->active)return false;
+    const int center=(int)(packet.sourceLocalX/CELL);
+    for(int delta:{0,-1,1,-2,2,-3,3}) {
+        int i=center+delta;float x,y;
+        if(i<0||!holidayCapSurface(*w,(size_t)i,*m,x,y,true))continue;
+        if(y<f.release.y+8.f||y>f.release.y+320.f||std::fabs(x-f.release.x)>330.f)continue;
+        if(w->h_[i]>=cfg.maxCap-.2f)continue;
+        destination={x,y};return true;
+    }
+    return false;
+}
+static float holidayLandCap(HolidayFlake& f,float prevX,float prevY) {
+    if(f.capPacket<0||f.capPacket>=(int)H27.capPackets.size()||f.p.vy<=0.f||f.p.y<prevY)return 0.f;
+    const Mon* m=holidayFindMonitor(H27.output);if(!m||!m->active())return 0.f;
+    // Swept downward crossing: whichever exposed roof is encountered first
+    // catches the packet, even if it was not its original window.
+    Win* hit=nullptr;int column=-1;float hitY=f.p.y+2.f,hitX=f.p.x;
+    for(auto* w:S.ztop)if(w->active) {
+        int i=(int)((f.p.x-w->origin)/CELL);float x,y;
+        if(i<0||!holidayCapSurface(*w,(size_t)i,*m,x,y,true))continue;
+        float a=clampf((y-prevY)/std::max(.001f,f.p.y-prevY),0.f,1.f);
+        float crossX=prevX+(f.p.x-prevX)*a;
+        i=(int)std::floor((crossX-w->origin)/CELL);
+        if(i<0||!holidayCapSurface(*w,(size_t)i,*m,x,y,true))continue;
+        if(prevY>y+1.f||f.p.y<y-1.f||y>=hitY)continue;
+        hit=w;column=i;hitY=y;hitX=crossX;
+    }
+    if(!hit)return 0.f;
+    float landed=0.f;
+    for(int d:{0,-1,1,-2,2,-3,3,-4,4,-5,5}) {
+        if(column+d<0)continue;
+        landed+=holidayDepositArea(*hit,(size_t)(column+d),*m,std::max(0.f,f.p.m-landed),true);
+    }
+    f.p.m=std::max(0.f,f.p.m-landed);H27.capLandedMass+=landed;
+    if(landed>0.f){f.p.x=hitX;f.p.y=hitY-1.f;}
+    return landed;
+}
+static bool holidayStart() {
+    if (!H27.preview && !holidayDateNow()) return false;
+    const Mon* m = holidayChooseMonitor();
+    if (!m) return false;
+    const Win* anchor = nullptr;
+    HolidayRect box = holidayTargetBox(*m, anchor);
+    if (box.w <= 0) return false;
+    HolidayRect monitor = holidayMonitorRect(*m);
+    int count = 0;
+    std::vector<uint8_t> extracted(S.ps.size(), 0);
+    for (size_t i = 0; i < S.ps.size(); ++i)
+        if (holidayVisibleFlake(S.ps[i], monitor)) { extracted[i] = 1; ++count; }
+    // Stage the full visible field, never a sample of it. Sparse settings wait
+    // for enough existing flakes and use a smaller composition instead of
+    // synthesizing replacements. Exposed same-output cap mass transfers to
+    // real weighted packets; hidden caps, debris, off-screen and other-output
+    // particles remain owned by the ordinary simulation.
+    int capSlots=std::min({768,cfg.maxParticles/3,std::max(0,cfg.maxParticles+1500-(int)S.ps.size())});
+    int estimate=count+(int)std::min<size_t>(holidayCapCellCount(*m),capSlots);
+    int required = std::max(60, std::min({180, cfg.maxParticles / 3, (int)(box.w * .30f)}));
+    if (estimate < required) return false;
+    float densityWidth = std::max(90.f, box.w * .64f);
+    if (estimate < densityWidth) {
+        float factor = std::max(.45f, std::sqrt(estimate / densityWidth));
+        box.x += box.w * (1.f - factor) * .5f;
+        box.y += box.h * (1.f - factor) * .5f;
+        box.w *= factor; box.h *= factor;
+    }
+    std::vector<HolidaySeed> guided;
+    guided.reserve(count);
+    H27.capPackets.clear();H27.capVisuals.clear();H27.capLiftedMass=H27.capLandedMass=H27.capRefundedMass=0;
+    H27.airborneCount=count;
+    holidayHarvestCaps(*m,capSlots,guided);
+    H27.capPacketCount=H27.capPackets.size();
+    size_t k = 0;
+    for (size_t i = 0; i < S.ps.size(); ++i) {
+        if (extracted[i]) guided.push_back({S.ps[i],-1});
+        else S.ps[k++] = S.ps[i];
+    }
+    S.ps.resize(k);
+    count=(int)guided.size();
+    auto targets = holidayTargets(box, count);
+    auto byX = [](auto& a, auto& b) { return a.x == b.x ? a.y < b.y : a.x < b.x; };
+    std::sort(guided.begin(),guided.end(),[&](const HolidaySeed& a,const HolidaySeed& b){return byX(a.p,b.p);});
+    std::sort(targets.begin(), targets.end(), byX);
+    const HolidayVec c{box.x + box.w * .5f, box.y + box.h * .5f};
+    // Scale visual coverage, not identity or mass. At max_particles=50000
+    // the small crystals remain individually nuanced and the counter of 0
+    // remains open; the same originals regain normal radius/opacity on exit.
+    const float density = std::min(1.f, std::max(420.f, box.w * 1.15f) / count);
+    const float sizeScale = std::pow(density, .20f);
+    const float alphaScale = std::pow(density, .60f);
+    H27.flakes.reserve(guided.size());
+    for (int i = 0; i < count; ++i) {
+        HolidayFlake f{};
+        f.p = guided[i].p; f.capPacket=guided[i].capPacket; f.from = {f.p.x, f.p.y}; f.target = {targets[i].x, targets[i].y};
+        f.hero = targets[i].hero;
+        f.phase = f.p.ph; f.sn = std::sin(f.phase); f.cs = std::cos(f.phase);
+        float dx = f.from.x - c.x, dy = f.from.y - c.y, distance = std::hypot(dx, dy);
+        HolidayVec tangent{-dy / std::max(distance, 1.f), dx / std::max(distance, 1.f)};
+        float arc = clampf(distance * .42f, 40.f, std::min(m->w, m->h) * .31f);
+        // All source positions participate, including those initially above
+        // the numerals. Bounded Bezier controls give a coherent upward curl
+        // with no screen-edge teleport or frame-dependent velocity spikes.
+        f.lift = holidayClampPoint({f.from.x + tangent.x * (12.f + 10.f * f.sn),
+                                   f.from.y - (20.f + 14.f * (f.cs + 1.f))}, monitor);
+        f.c1 = holidayClampPoint({f.lift.x + tangent.x * arc, f.lift.y + tangent.y * arc - arc * .24f}, monitor);
+        f.c2 = holidayClampPoint({f.target.x - tangent.x * arc * .5f, f.target.y - tangent.y * arc * .5f - arc * .25f}, monitor);
+        f.delay = clampf(.58f * distance / std::max(m->w * .68f, 1.f) + .19f * (f.sn + 1.f) * .5f, 0.f, .79f);
+        f.peelDelay = 2.f * (float)i / std::max(1, count - 1);
+        float rawSize = f.p.r * (f.p.layer == 2 ? 3.3f : f.p.layer == 0 ? 2.6f : 2.5f);
+        const auto& t = targets[i];
+        const float core = 1.f - t.grain;
+        const float tier = f.hero ? 1.28f : t.grain > .80f ? .93f : .99f + core*.12f;
+        f.targetSize = std::max(2.f, clampf(rawSize * 1.23f * tier, 5.6f, 12.f) * sizeScale);
+        f.targetAlpha = 1.f - std::pow(1.f - (.79f + .055f * f.sn + .065f*core + (f.hero?.025f:0.f)), alphaScale * 1.16f);
+        f.targetTint = clampf(.12f + .66f*t.light + .13f*core + .025f*f.cs, .05f, .91f);
+        if (t.light > .72f && t.grain > .72f && f.sn > .64f) f.targetTint = .96f;
+        H27.flakes.push_back(f);
+    }
+    H27.age = 0; H27.played = true; H27.startBudget = cfg.maxParticles;
+    H27.bursts = H27.gestureCount = 0; H27.lastGesture = -10.f;
+    H27.startCount = H27.flakes.size(); H27.releasedCount = 0;
+    H27.sparks.clear(); H27.comets.clear(); H27.output = m->name;
+    H27.monitor = monitor; H27.box = box; H27.workspace = m->ws; H27.specialWorkspace = m->sws;
+    H27.window = anchor ? anchor->addr : "";
+    if (anchor) H27.anchor = {anchor->x, anchor->y, anchor->w, anchor->h};
+    H27.originalOverlaps.clear();
+    for (const auto* w : S.ztop)
+        if (w->active && holidayIntersects(box, {w->x, w->y, w->w, w->h})) H27.originalOverlaps.push_back(w->addr);
+    return true;
+}
+static bool holidayNear(float a, float b, float eps = 1.f) { return std::fabs(a - b) <= eps; }
+static bool holidayPlacementValid() {
+    const auto* m = holidayFindMonitor(H27.output);
+    if (!m || !m->active() || H27.workspace != m->ws || H27.specialWorkspace != m->sws ||
+        !holidayNear(H27.monitor.x, m->x) || !holidayNear(H27.monitor.y, m->y) ||
+        !holidayNear(H27.monitor.w, m->w) || !holidayNear(H27.monitor.h, m->h) ||
+        H27.box.y < m->y + m->topMargin || !holidayClearBox(H27.box) || !holidayCapClearBox(H27.box)) return false;
+    if (!H27.window.empty()) {
+        const Win* anchor = nullptr;
+        for (auto* w : S.ztop) if (w->addr == H27.window && w->active) { anchor = w; break; }
+        if (!anchor || !holidayNear(anchor->x, H27.anchor.x, 20.f) || !holidayNear(anchor->y, H27.anchor.y, 20.f) ||
+            !holidayNear(anchor->w, H27.anchor.w, 20.f)) return false;
+    }
+    for (const auto* w : S.ztop) if (w->active && holidayIntersects(H27.box, {w->x, w->y, w->w, w->h}) &&
+        std::find(H27.originalOverlaps.begin(), H27.originalOverlaps.end(), w->addr) == H27.originalOverlaps.end()) return false;
+    return true;
+}
+static bool holidayReturnFlake(HolidayFlake& f) {
+    if(f.p.m<=.0001f){++H27.releasedCount;return true;}
+    // Keep the legacy priority-particle ceiling when the quota did not change.
+    // If the user reduced it during the scene, do not append past the new
+    // ordinary limit (any already-existing priority headroom is left intact).
+    size_t ceiling = (size_t)(cfg.maxParticles + (cfg.maxParticles < H27.startBudget ? 0 : 1500));
+    const Mon* m = holidayFindMonitor(H27.output);
+    if (!m || !m->active() || !holidayContains(holidayMonitorRect(*m), f.p.x, f.p.y) ||
+        !std::isfinite(f.p.x) || !std::isfinite(f.p.y) || S.ps.size() >= ceiling) return false;
+    f.p.vx = clampf(f.p.vx, -100.f, 100.f);
+    f.p.vy = clampf(f.p.vy, 12.f, 140.f);
+    // The originals remain in the same budget throughout guidance. Release
+    // them to ordinary physics directly, never to another display.
+    S.ps.push_back(f.p); ++H27.releasedCount;
+    return true;
+}
+static void holidayFinish(bool returnFlakes = true) {
+    for (auto& f : H27.flakes) {
+        // On cancellation (including all outputs paused), refund the actual
+        // cap mass to its surviving source first, then ordinary fall if safe.
+        if(f.capPacket>=0)holidayRefundCap(f);
+        if(returnFlakes)holidayReturnFlake(f);
+    }
+    // One celebration per process: release the large temporary guidance
+    // buffers, even if the user keeps the snow running for the rest of winter.
+    std::vector<HolidayFlake>().swap(H27.flakes);
+    std::vector<HolidaySpark>().swap(H27.sparks);
+    std::vector<HolidayComet>().swap(H27.comets);
+    std::vector<HolidayCapPacket>().swap(H27.capPackets);
+    H27.capVisuals.clear();
+    H27.age = 0;
+}
+static float holidayEase(float u) { u = clampf(u, 0.f, 1.f); return u * u * u * (u * (u * 6.f - 15.f) + 10.f); }
+static HolidayVec holidayCurve(const HolidayFlake& f, float u) {
+    float v = 1.f - u, a = v*v*v, b = 3.f*v*v*u, c = 3.f*v*u*u, d = u*u*u;
+    return {a*f.lift.x + b*f.c1.x + c*f.c2.x + d*f.target.x,
+            a*f.lift.y + b*f.c1.y + c*f.c2.y + d*f.target.y};
+}
+struct HolidayBloomPlan { HolidayVec origin; HolidayRect envelope; float radius = 0; };
+static HolidayBloomPlan holidayBloomPlan(int index) {
+    const auto& b = H27.box;
+    const auto& m = H27.monitor;
+    const Mon* mon = holidayFindMonitor(H27.output);
+    if (!mon) return {};
+    const float desired = clampf(b.h*.54f, 42.f, 62.f);
+    // Whole bloom + streak/launch margin must fit; skip rather than draw over
+    // the lettering, a bright titlebar cap, a dock, or a neighbor's screen.
+    for (float factor : {1.f,.86f,.71f,.60f}) {
+        const float r = desired*factor, pad = r+11.f;
+        if (r < 30.f) continue;
+        for (int flip : {0,1}) {
+            bool right = (index==1) != (flip==1);
+            float x = right ? b.x+b.w+pad+12.f : b.x-pad-12.f;
+            for (float fy : {.48f,.59f,.35f,.72f}) {
+                float y = clampf(b.y+b.h*fy,m.y+mon->topMargin+pad+2.f,m.y+m.h-pad-2.f);
+                HolidayRect rect{x-pad,y-pad,2.f*pad,2.f*pad};
+                if (rect.x < m.x+2.f || rect.x+rect.w > m.x+m.w-2.f ||
+                    rect.y < m.y+mon->topMargin+2.f || rect.y+rect.h > m.y+m.h-2.f ||
+                    holidayIntersects(rect,b) || !holidayClearBox(rect) || !holidayCapClearBox({rect.x-6.f, rect.y-6.f,rect.w+12.f,rect.h+12.f})) continue;
+                return {{x,y},rect,r};
+            }
+        }
+    }
+    return {};
+}
+static HolidayVec holidaySparkAt(const HolidaySpark& s, float t) {
+    float u = clampf(t/s.life,0.f,1.f), v = 1.f-u;
+    float reach = 1.f-v*v*v; // quick coherent radial bloom, decelerating
+    return {s.from.x+s.v.x*reach,s.from.y+s.v.y*reach+4.f*u*u};
+}
+static void holidayBurst(int index) {
+    if (H27.sparks.size()+24 > HOLIDAY_SPARK_MAX) return;
+    const auto plan = holidayBloomPlan(index);
+    if (plan.radius <= 0.f) return;
+    float tint = index==0 ? .10f : index==1 ? .53f : .94f;
+    H27.comets.push_back({{plan.origin.x+(index==1?-7.f:7.f),plan.origin.y+std::min(30.f,plan.radius*.63f)},
+                          plan.origin,plan.envelope,H27.age,tint});
+    float birth = H27.age+HOLIDAY_COMET_TIME;
+    for (int i=0;i<24;++i) {
+        bool main = i<16;
+        float a = ((i%8)+(i<8?0.f:i<16?.16f:.53f))*6.2831853f/8.f+(.12f*index);
+        float reach = plan.radius*(i<8?.99f:i<16?.75f:.53f)*( .93f + .07f*(i%3)/2.f);
+        float life = HOLIDAY_BLOOM_TIME-(i%3)*.025f;
+        H27.sparks.push_back({plan.origin,{std::cos(a)*reach,std::sin(a)*reach},birth,life,
+                               main?1.75f+(i%3)*.13f:1.16f,a,tint});
+    }
+}
+static void holidayBrush() {
+    if (!cfg.holidayInteraction || !cfg.mouse || !S.cursorValid || H27.gestureCount >= 6 ||
+        H27.age - H27.lastGesture < .57f || H27.age >= HOLIDAY_HOLD_END - .9f) return;
+    float speed2 = S.mvx*S.mvx + S.mvy*S.mvy;
+    if (speed2 < 110.f * 110.f || !std::isfinite(speed2)) return;
+    const auto& b = H27.box;
+    float speed = std::sqrt(speed2), ux = S.mvx / speed, uy = S.mvy / speed;
+    float sweep = std::min(76.f, speed * .085f);
+    HolidayVec a{S.cx - ux*sweep, S.cy - uy*sweep};
+    // Only a purposeful, moving stroke around the numerals enters this path.
+    // The existing Hyprland cursor poll is reused; no input focus or overlay
+    // event handler is installed, and idle hover has no effect.
+    HolidayRect brushBox{std::min(a.x, S.cx) - 104.f, std::min(a.y, S.cy) - 104.f,
+                         std::fabs(a.x-S.cx) + 208.f, std::fabs(a.y-S.cy) + 208.f};
+    if (!holidayIntersects(brushBox, b)) return;
+    bool hit = false;
+    for (auto& f : H27.flakes) {
+        if (H27.age - f.lastImpulse < .58f) continue;
+        float px = f.target.x - a.x, py = f.target.y - a.y;
+        float projection = clampf(px*ux + py*uy, 0.f, sweep);
+        float dx = px - ux*projection, dy = py - uy*projection;
+        float d2 = dx*dx + dy*dy;
+        if (d2 >= 102.f * 102.f) continue;
+        float distance = std::sqrt(d2), side = ux*dy - uy*dx;
+        float falloff = 1.f - distance / 102.f;
+        float force = (1170.f + std::min(150.f, speed * .12f)) * std::sqrt(falloff);
+        float sign = side > 0.f ? 1.f : side < 0.f ? -1.f : (f.sn >= 0.f ? 1.f : -1.f);
+        // The gap opens along the swipe and curls away on both sides; each
+        // individual crystal subsequently springs back to its exact stroke.
+        f.driftV.x += force * (ux*.79f - uy*sign*.61f);
+        f.driftV.y += force * (uy*.79f + ux*sign*.61f);
+        float v = std::hypot(f.driftV.x, f.driftV.y);
+        if (v > 1320.f) { f.driftV.x *= 1320.f / v; f.driftV.y *= 1320.f / v; }
+        f.lastImpulse = H27.age; hit = true;
+    }
+    if (hit) { H27.lastGesture = H27.age; ++H27.gestureCount; }
+}
+static void holidayUpdate(float dt) {
+    if (!H27.allowed || !cfg.holiday2027) { if (H27.running()) holidayFinish(); return; }
+    if (H27.played && !H27.running()) return;
+    if (S.t >= H27.nextDateCheck) { H27.dateActive = H27.preview || holidayDateNow(); H27.nextDateCheck = S.t + 1.0; }
+    if (!H27.dateActive) { H27.eligibleSince = -1; if (H27.running()) holidayFinish(); return; }
+    if (H27.eligibleSince < 0) H27.eligibleSince = S.t;
+    if (!H27.running()) {
+        if (S.t - H27.eligibleSince > 20.0) { H27.played = true; return; }
+        bool hasRoof=false;
+        if(const Mon* m=holidayChooseMonitor())for(const Win* w:S.ztop)if(w->active && w->h_.size()>1 &&
+            holidayContains(holidayMonitorRect(*m),w->x+w->w*.5f,w->y)){hasRoof=true;break;}
+        if (S.t >= H27.nextTry && S.t >= (hasRoof?9.0:4.0)) { H27.nextTry = S.t + .55; holidayStart(); }
+        if (!H27.running()) return;
+    }
+    if (!holidayPlacementValid() || cfg.maxParticles < H27.startBudget) { holidayFinish(); return; }
+    H27.age += dt;
+    if (!cfg.holidayFireworks) { H27.sparks.clear(); H27.comets.clear(); }
+    constexpr float burstAt[] = {4.45f, 5.61f, 6.77f};
+    while (H27.bursts < 3 && H27.age >= burstAt[H27.bursts]) {
+        int index = H27.bursts++;
+        if (cfg.holidayFireworks) holidayBurst(index);
+    }
+    H27.sparks.erase(std::remove_if(H27.sparks.begin(), H27.sparks.end(), [](const HolidaySpark& s) { return H27.age >= s.born + s.life; }), H27.sparks.end());
+    H27.comets.erase(std::remove_if(H27.comets.begin(), H27.comets.end(), [](const HolidayComet& c) { return H27.age >= c.born+HOLIDAY_COMET_TIME+HOLIDAY_BLOOM_TIME; }), H27.comets.end());
+    const auto& m = H27.monitor;
+    if (H27.age >= HOLIDAY_FORM_END && H27.age < HOLIDAY_HOLD_END) holidayBrush();
+    float sway = holidayEase((H27.age - HOLIDAY_FORM_END) / .25f);
+    const float sinT = std::sin(H27.age * 1.9f), cosT = std::cos(H27.age * 1.9f);
+    for (size_t i = 0; i < H27.flakes.size();) {
+        auto& f = H27.flakes[i];
+        float prevX=f.p.x,prevY=f.p.y;
+        float peel = H27.age - HOLIDAY_HOLD_END - f.peelDelay;
+        if (H27.age < HOLIDAY_LIFT_END) {
+            auto p = holidayMix(f.from, f.lift, holidayEase(H27.age / HOLIDAY_LIFT_END));
+            f.p.x = p.x; f.p.y = p.y;
+        } else if (H27.age < HOLIDAY_FORM_END) {
+            float u = holidayEase((H27.age - HOLIDAY_LIFT_END - f.delay) / (HOLIDAY_FORM_END - HOLIDAY_LIFT_END - f.delay));
+            auto p = holidayCurve(f, u);
+            f.p.x = p.x; f.p.y = p.y;
+        } else if (peel < 0.f) {
+            // Damped elastic fracture, recovery within approximately one
+            // second. Idle particles simply twinkle (no continuous force).
+            f.driftV.x += (-88.f*f.drift.x - 16.5f*f.driftV.x)*dt;
+            f.driftV.y += (-88.f*f.drift.y - 16.5f*f.driftV.y)*dt;
+            f.drift.x += f.driftV.x*dt; f.drift.y += f.driftV.y*dt;
+            float d2 = f.drift.x*f.drift.x + f.drift.y*f.drift.y;
+            if (d2 > 52.f*52.f) { float s = 52.f/std::sqrt(d2); f.drift.x *= s; f.drift.y *= s; f.driftV.x *= .35f; f.driftV.y *= .35f; }
+            f.p.x = f.target.x + f.drift.x + sway * 1.15f * (f.sn*cosT + f.cs*sinT);
+            f.p.y = f.target.y + f.drift.y + sway * 1.15f * (f.cs*cosT - f.sn*sinT);
+        } else {
+            if (!f.releaseStarted) {
+                f.releaseStarted = true;
+                f.release = {f.p.x, f.p.y};
+                float side = f.target.x < H27.box.x + H27.box.w*.5f ? -1.f : 1.f;
+                // Reopen the field, not a concentrated white veil drifting
+                // across the window. Depth and original source direction
+                // spread the peeling crystals at different speeds.
+                float spread = clampf((f.from.x - f.target.x) * .24f, -105.f, 105.f);
+                f.releaseV = {60.f*f.sn + spread + S.curWind*.42f + side*27.f,
+                              16.f + 20.f*(f.cs+1.f) + f.p.layer*14.f};
+                f.land=holidayFindLanding(f,f.landing);
+            }
+            float u = clampf(peel, 0.f, 1.5f), s = u / 1.5f;
+            float bow = 4.f*s*(1.f-s);
+            f.p.x = f.release.x + f.releaseV.x*u + bow*18.f*f.sn;
+            f.p.y = f.release.y + f.releaseV.y*u + 22.f*u*u - bow*10.f;
+            f.p.vx = f.releaseV.x + (4.f/1.5f)*(1.f-2.f*s)*18.f*f.sn;
+            f.p.vy = f.releaseV.y + 44.f*u - (4.f/1.5f)*(1.f-2.f*s)*10.f;
+            if(f.land) {
+                // Short, accelerating downward arc to a real roof; it is
+                // not attached to stale geometry and must collide to land.
+                float q=s*s;
+                f.p.x=f.release.x+(f.landing.x-f.release.x)*holidayEase(s)+bow*13.f*f.sn;
+                f.p.y=f.release.y+(f.landing.y+4.f-f.release.y)*q-bow*7.f;
+                f.p.vx=(f.landing.x-f.release.x)/1.5f;
+                f.p.vy=std::max(12.f,(f.landing.y-f.release.y)*2.f*s/1.5f);
+            }
+        }
+        auto p = holidayClampPoint({f.p.x, f.p.y}, m); f.p.x = p.x; f.p.y = p.y;
+        // Peel the text into real normal snow progressively, left to right.
+        // The reinserted flakes immediately regain ordinary collision physics.
+        bool settled=peel>=0.f&&holidayLandCap(f,prevX,prevY)>0.f;
+        if(settled||peel>=1.5f) {
+            if(settled&&f.p.m>.0001f){f.p.ignore=.16f;f.p.vx=45.f*f.sn;}
+            holidayReturnFlake(f);
+            if (i + 1 < H27.flakes.size()) H27.flakes[i] = H27.flakes.back();
+            H27.flakes.pop_back();
+            continue;
+        }
+        ++i;
+    }
+    if (H27.age >= HOLIDAY_END || H27.flakes.empty()) holidayFinish();
 }
 
 // перенос сугроба при изменении геометрии (мировые координаты, без растяжения)
@@ -692,6 +1419,18 @@ static bool collide(Particle& p, float oy) {
         float s = w->base[i] - w->h_[i];
         if (oy <= s + 1.f && p.y >= s - p.r * 0.3f) {
             if (occluded(w, p.x, s)) continue;
+            if(p.seasonalCap) {
+                const Mon* m=nullptr;
+                for(const auto& mon:S.mons)if(mon.active()&&holidayContains(holidayMonitorRect(mon),p.x,s)){m=&mon;break;}
+                if(!m)continue;
+                float accepted=0.f;
+                for(int d:{0,-1,1,-2,2,-3,3,-4,4,-5,5})if(i+d>=0)
+                    accepted+=holidayDepositArea(*w,(size_t)(i+d),*m,std::max(0.f,p.m-accepted),true);
+                p.m=std::max(0.f,p.m-accepted);H27.capLandedMass+=accepted;
+                if(p.m<=.0001f)return true;
+                p.ignore=.16f; // Overflow continues falling rather than silently disappearing.
+                return false;
+            }
             float sp = std::sqrt(p.vx * p.vx + p.vy * p.vy);
             if (p.type == CLUMP) {
                 if (sp > 200.f) {
@@ -887,15 +1626,36 @@ static void spawnFlakes(float dt) {
     std::vector<int> live(S.mons.size(), 0);
     for (const auto& p : S.ps) {
         if (p.type != FLAKE) continue;
+        if (H27.running()) {
+            // During the selected-output pause, do not assign vertically
+            // stacked neighbors' visible flakes by x alone. First prefer an
+            // actual output rectangle, then the nearest top spawn strip.
+            bool assigned = false;
+            for (size_t i = 0; i < S.mons.size(); ++i) {
+                const auto& m = S.mons[i];
+                if (m.active() && holidayContains(holidayMonitorRect(m), p.x, p.y)) { ++live[i]; assigned = true; break; }
+            }
+            if (!assigned) for (size_t i = 0; i < S.mons.size(); ++i) {
+                const auto& m = S.mons[i];
+                if (m.active() && p.x >= m.x - 60.f && p.x < m.x + m.w + 60.f && p.y >= m.y - 40.f && p.y < m.y) { ++live[i]; break; }
+            }
+            continue;
+        }
         for (size_t i = 0; i < S.mons.size(); ++i) {
             const auto& m = S.mons[i];
             if (m.active() && p.x >= m.x && p.x < m.x + m.w) { ++live[i]; break; }
         }
     }
+    // The guided originals have left S.ps temporarily, but they still belong
+    // to the same output. Do not inflate its regular spawn quota during the
+    // animation or starve the other active displays at a tight global limit.
+    if (H27.running()) for (size_t i = 0; i < S.mons.size(); ++i)
+        if (S.mons[i].active() && S.mons[i].name == H27.output) { live[i] += H27.reserved(); break; }
 
     for (size_t i = 0; i < S.mons.size(); ++i) {
         auto& m = S.mons[i];
         if (!m.active()) continue;
+        if (H27.running() && m.name == H27.output) continue;
         int quota = std::max(50, (int)std::lround(flakeBudget * ((double)m.w * m.h / totalArea)));
         if (live[i] >= quota) continue;
         float x0 = m.x - 60.f, x1 = m.x + m.w + 60.f;
@@ -1152,6 +1912,13 @@ static void syncMonitors() {
         mons.push_back(mo);
     }
     if (!mons.empty()) {
+        if(H27.running()&&!H27.capPackets.empty()) {
+            auto next=std::find_if(mons.begin(),mons.end(),[](const Mon& n){return n.name==H27.output;});
+            const Mon* old=holidayFindMonitor(H27.output);
+            if(next==mons.end()||!old||!next->dpms||old->ws!=next->ws||old->sws!=next->sws||
+               std::fabs(old->x-next->x)>.1f||std::fabs(old->y-next->y)>.1f||std::fabs(old->w-next->w)>.1f||
+               std::fabs(old->h-next->h)>.1f)holidayFinish();
+        }
         S.mons = std::move(mons);
         recomputeWorldBounds();
     }
@@ -1215,6 +1982,23 @@ static void syncClients() {
         mo.fullscreen = false;
     }
 
+    if(H27.running()&&!H27.capVisuals.empty()) {
+        bool changed=false;
+        for(const auto& [addr,visual]:H27.capVisuals) {
+            auto prev=S.wins.find(addr);
+            auto next=std::find_if(c.a.begin(),c.a.end(),[&](const J& e){return e["address"].s==addr;});
+            if(prev==S.wins.end()||next==c.a.end()){changed=true;break;}
+            const auto& e=*next;const Win& w=*prev->second;
+            bool mapped=e["mapped"].t==J::Nul?true:e["mapped"].truthy();
+            bool visible=e["visible"].t==J::Bool?e["visible"].b:true;
+            bool active=mapped&&!e["hidden"].truthy()&&visible&&
+                (e["pinned"].truthy()||visibleWs.count(e["workspace"]["name"].s))&&
+                std::max(e["fullscreen"].num(),e["fullscreenClient"].num())<2.;
+            if(!active||std::fabs(w.x-e["at"][0].num())>.1||std::fabs(w.y-e["at"][1].num())>.1||
+                std::fabs(w.w-e["size"][0].num())>.1||std::fabs(w.h-e["size"][1].num())>.1){changed=true;break;}
+        }
+        if(changed)holidayFinish(); // restore old, still valid source before any mutation
+    }
     for (auto& e : c.a) {
         std::string addr = e["address"].s;
         if (addr.empty()) continue;
@@ -1244,7 +2028,7 @@ static void syncClients() {
             for (auto& mo : S.mons)
                 if ((!mo.ws.empty() && mo.ws == w.ws) || (!mo.sws.empty() && mo.sws == w.ws)) mo.fullscreen = true;
         }
-        w.active = vis && !w.fullscreen && nw > 2 && nh > 2;
+        w.active = vis && !w.fullscreen && nw>2 && nh>2;
         if (!w.active && w.wasActive && (!w.mapped || (w.hidden && !w.inGroup))) dropAll(w);
         // неактивные окна (другой воркспейс / фоновая вкладка группы) хранят снег; геометрия догоняется без сброса
         applyGeometry(w, nx, ny, nw, nh, w.active && w.wasActive, tn);
@@ -1491,7 +2275,7 @@ void main(){
         float n = vn(q * 2.2 + vec2(ph * 3.1, ph * 1.7));
         a = pow(clamp(1.0 - d, 0.0, 1.0), 1.75) * (0.72 + 0.28 * n);
         c = mix(uMid, uTop, 0.35) * warmTint;
-    } else {
+    } else if (kind < 4.5) {
         // Осколок упавшей сосульки (SHARD): полупрозрачный стеклянно-ледяной клин
         vec2 rq = rot2(q, ph);
         float sx = abs(rq.x) * 3.4;
@@ -1500,6 +2284,70 @@ void main(){
         float spec = smoothstep(0.0, 0.35, rq.x) * (1.0 - smoothstep(0.15, 0.6, abs(rq.x - 0.1)));
         a = shard * 0.78;
         c = mix(vec3(0.76, 0.92, 1.0), vec3(1.0), 0.35 + spec * 0.65) * warmTint;
+    } else if (kind >= 9.0) {
+        // A compact oriented comet sprite, using the existing point batch.
+        // The far tail narrows and fades; the ivory head has a soft, small
+        // colored fringe. No additive bloom, background wash or new texture.
+        vec2 rq = rot2(q,-ph);
+        float lengthAlong = clamp((rq.x+.92)/1.38,0.0,1.0);
+        float w = mix(.035,.19,lengthAlong);
+        float streak = (1.0-smoothstep(w*.48,w,abs(rq.y)))*
+                       smoothstep(-.97,-.75,rq.x)*(1.0-smoothstep(.27,.50,rq.x))*
+                       pow(lengthAlong,1.65);
+        float headD = length((rq-vec2(.36,0.0))*vec2(1.0,1.08));
+        float head = 1.0-smoothstep(.06,.29,headD);
+        float halo = (1.0-smoothstep(.18,.47,headD))*.20;
+        vec3 ice = vec3(.35,.76,1.0), gold = vec3(.99,.70,.27), rose = vec3(.99,.52,.72);
+        vec3 jewel = vP.w<.34 ? ice : vP.w<.76 ? gold : rose;
+        a = clamp(max(head,streak*.68)+halo,0.0,1.0);
+        c = mix(jewel,vec3(1.0,.98,.95),.28+.64*head);
+    } else {
+        // Festive crystals share this shader/vertex format. A fractional tag
+        // morphs from the original layer's flake into a frosted six-ray crystal
+        // and back; the physical flake's radius, mass, and layer never change.
+        float morph = clamp(fract(kind) / 0.8, 0.0, 1.0);
+        float layer = floor(kind) - 5.0;
+        bool spark = kind >= 8.0;
+        vec2 rq = rot2(q, ph);
+        float ang = atan(rq.y, rq.x);
+        float normalA = 0.0;
+        vec3 normalC = baseCol;
+        if (layer > 1.5 && !spark) {
+            float bokeh = 1.0 - smoothstep(1.0 - vP.z, 1.0, d);
+            float ring = 0.78 + 0.28 * smoothstep(0.28, 0.88, d);
+            float star = pow(abs(cos(ang * 3.0)), 8.0) * (1.0-smoothstep(0.12,0.95,d)) * smoothstep(0.04,0.32,d);
+            float core = (1.0-smoothstep(0.0,0.45,d)) * 0.35;
+            float shimmer = 0.78 + 0.22 * sin(uTime * 2.4 + ph * 4.0 + uWind * 0.035);
+            normalA = clamp(bokeh + star * 0.42 * shimmer, 0.0, 1.0);
+            normalC = baseCol * ring + (star * 0.55 + core * 0.25) * shimmer * mix(vec3(1.0), uTop * warmTint, 0.5);
+        } else {
+            float qang = atan(q.y, q.x);
+            float rad = d + 0.06 * sin(qang * 3.0 + ph) + 0.03 * cos(qang * 5.0 - ph);
+            normalA = 1.0 - smoothstep(1.0-vP.z, 1.0, rad);
+            normalC = baseCol * (1.0 - 0.14*q.y - 0.08*d);
+        }
+        float ray = pow(abs(cos(ang * 3.0)),12.0)*(1.0-smoothstep(.18,.97,d));
+        float facet = max(abs(rq.x),abs(rq.x*.5+rq.y*.866));
+        facet = max(facet,abs(rq.x*.5-rq.y*.866));
+        float core = 1.0-smoothstep(.16,.67,facet);
+        float rim = (1.0-smoothstep(.60,.81,facet))*smoothstep(.32,.57,facet);
+        float haze = .12*(1.0-smoothstep(.25,1.0,d));
+        float glint = .92+.08*sin(uTime*1.48+ph*3.4);
+        float crystalA = clamp(max(max(core*.90,ray*.94),rim*.66)*glint+haze,0.0,1.0);
+        // Different faces reveal blue frost in their fine lower/right edge and
+        // catch a continuous, directional light across the digit's stroke.
+        float key = clamp(.55-.34*q.x-.44*q.y,0.0,1.0);
+        vec3 iceShadow = mix(vec3(.19,.42,.66),vec3(.43,.72,.89),vP.w);
+        vec3 iceLight = mix(vec3(.67,.91,.99),vec3(1.0,.985,.95),smoothstep(.29,.82,vP.w));
+        iceLight = mix(iceLight, vec3(1.0,.86,.88),smoothstep(.90,.98,vP.w)*.62);
+        vec3 ice = mix(iceShadow,iceLight,clamp(.19+.64*core+.32*ray+.28*key-.32*rim,0.0,1.0));
+        vec3 crystalC = mix(baseCol,ice,.86);
+        if (spark) {
+            vec3 jewel = vP.w<.34 ? vec3(.45,.82,1.0) : vP.w<.76 ? vec3(1.0,.77,.38) : vec3(1.0,.56,.76);
+            crystalC = mix(jewel,vec3(1.0),core*.69);
+        }
+        a = mix(normalA, crystalA, morph);
+        c = mix(normalC, crystalC, morph);
     }
 
     a *= vP.y;
@@ -1663,6 +2511,9 @@ static void initGLObjects() {
 static std::vector<float> vbP[3], vbC, vbI;
 static void buildParticleBuffers() {
     for (auto& v : vbP) v.clear();
+    const bool staged = H27.running();
+    const float normalGain = staged ? std::max(1.f-holidayEase(H27.age/HOLIDAY_LIFT_END),
+                                               holidayEase((H27.age-HOLIDAY_HOLD_END)/.86f)) : 1.f;
     for (const auto& p : S.ps) {
         // Не рисуем снег поверх всплывающих меню / лаунчеров / доков / оверлеев из j/layers
         if (occludedByLayer(p.x, p.y)) continue;
@@ -1680,8 +2531,101 @@ static void buildParticleBuffers() {
         } else {
             soft = 0.55f; alpha = 0.9f; size = p.r * 2.5f; tint = 0.6f + 0.3f * std::sin(p.ph); kind = 0.0f;
         }
+        // No new free-falling curtain through the lettering. A flake that
+        // naturally enters from an offscreen strip or neighboring display is
+        // still simulated normally, and only its focal-output vertex fades.
+        if (staged && p.type == FLAKE && holidayContains(H27.monitor, p.x, p.y)) {
+            alpha *= normalGain;
+            if (alpha <= .002f) continue;
+        }
         auto& v = vbP[p.layer];
         v.insert(v.end(), {p.x, p.y, size, alpha, soft, tint, kind, p.ph});
+    }
+    // Reuse the point buffers and shader: no new window, font, texture, blend
+    // mode or input surface. Shape refinement fades in and out with guidance.
+    if (!H27.running()) return;
+    const Mon* m = holidayFindMonitor(H27.output);
+    if (!m || !m->active()) return;
+    auto visible = [&](float x, float y) {
+        return holidayContains(H27.monitor, x, y) && !occludedByLayer(x, y);
+    };
+    float formStyle = holidayEase((H27.age - HOLIDAY_LIFT_END * .5f) / (HOLIDAY_FORM_END - HOLIDAY_LIFT_END*.5f));
+    float densityStyle = holidayEase((H27.age - 2.0f) / (HOLIDAY_FORM_END - 2.0f));
+    for (const auto& f : H27.flakes) {
+        const Particle& p = f.p;
+        if (!visible(p.x, p.y)) continue;
+        float size = p.r * (p.layer == 0 ? 2.6f : p.layer == 2 ? 3.3f : 2.5f);
+        float alpha = p.layer == 0 ? .45f : p.layer == 2 ? .26f : .90f;
+        float soft = p.layer == 0 ? .60f : p.layer == 2 ? .85f : .55f;
+        float tint = p.layer == 0 ? .20f : p.layer == 2 ? .85f : .6f + .3f * f.sn;
+        float peel = H27.age - HOLIDAY_HOLD_END - f.peelDelay;
+        float release = holidayEase(peel / 1.5f);
+        float disperse = holidayEase((peel-.28f)/1.22f);
+        float shape = formStyle * (1.f-release), coverage = densityStyle * (1.f-disperse);
+        size += (f.targetSize - size) * coverage;
+        alpha += (f.targetAlpha - alpha) * coverage;
+        tint += (f.targetTint - tint) * shape;
+        // Single low-amplitude settling glint follows the word horizontally.
+        float sweep = (H27.age-4.05f)/.75f;
+        if (sweep>=-.14f && sweep<=1.14f) {
+            float x = (f.target.x-H27.box.x)/H27.box.w;
+            float highlight = holidayEase(1.f-std::fabs(x-sweep)/.14f);
+            alpha = std::min(1.f,alpha*(1.f+.10f*highlight*shape));
+            tint = std::min(.98f,tint+.07f*highlight*shape);
+        }
+        if(f.capPacket>=0)alpha*=holidayEase(H27.age/HOLIDAY_LIFT_END);
+        float kind = 5.f + p.layer + .8f * shape;
+        vbP[p.layer].insert(vbP[p.layer].end(), {p.x, p.y, size, alpha, soft, tint, kind, p.ph});
+    }
+    if (cfg.holidayFireworks) {
+        int decorative = 0;
+        auto sparkle = [&](HolidayVec p,float size,float alpha,float tint,float kind,float angle) {
+            if (decorative>=HOLIDAY_FIREWORK_VERTEX_MAX || alpha<=.002f ||
+                !visible(p.x,p.y) || p.y < m->y+m->topMargin) return;
+            vbP[1].insert(vbP[1].end(),{p.x,p.y,size,alpha,.68f,tint,kind,angle});
+            ++decorative;
+        };
+        auto streak = [&](HolidayVec p,float size,float alpha,float tint,float angle) {
+            // Shift the sprite center so its ivory tip is exactly at p.
+            sparkle({p.x-std::cos(angle)*size*.18f,p.y-std::sin(angle)*size*.18f},
+                    size,alpha,tint,9.8f,angle);
+        };
+        for (const auto& c : H27.comets) {
+            // A cap/layer may move while a burst is alive; do not paint
+            // through the changed geometry, even outside the title box.
+            if (!holidayClearBox(c.envelope) || !holidayCapClearBox(c.envelope)) continue;
+            float elapsed = H27.age-c.born;
+            if (elapsed<HOLIDAY_COMET_TIME) {
+                float a = std::atan2(c.to.y-c.from.y,c.to.x-c.from.x);
+                for (int tail=4;tail>=0;--tail) {
+                    float u = (elapsed-tail*.022f)/HOLIDAY_COMET_TIME;
+                    if (u<=0.f) continue;
+                    float k = 1.f-(1.f-u)*(1.f-u);
+                    HolidayVec p = holidayMix(c.from,c.to,k);
+                    float alpha = .71f*holidayEase(u/.20f)*(1.f-.14f*holidayEase((u-.78f)/.22f));
+                    if (tail) sparkle(p,4.4f-tail*.59f,alpha*(.31f-tail*.054f),c.tint,8.8f,a);
+                    else streak(p,18.f,alpha,c.tint,a);
+                }
+                continue;
+            }
+            for (const auto& s : H27.sparks) {
+                if (std::fabs(s.born-(c.born+HOLIDAY_COMET_TIME))>.001f) continue;
+                float t = H27.age-s.born, u = clampf(t/s.life,0.f,1.f);
+                if (t<0.f||u>=1.f) continue;
+                float alpha = .73f*holidayEase(u/.14f)*(1.f-holidayEase((u-.32f)/.68f));
+                HolidayVec p = holidaySparkAt(s,t), past = holidaySparkAt(s,std::max(0.f,t-.085f));
+                float dx = p.x-past.x,dy = p.y-past.y;
+                float theta = (std::fabs(dx)+std::fabs(dy)>.0001f)?std::atan2(dy,dx):s.phase;
+                if (s.radius>1.5f) {
+                    // Tapered historical beads add a fine radial filament,
+                    // not another physical particle or a full-screen glow.
+                    for (int k=2;k>=1;--k) if(t>k*.037f)
+                        sparkle(holidaySparkAt(s,t-k*.037f),s.radius*(k==1?2.65f:1.8f),alpha*(k==1?.31f:.13f),s.tint,8.8f,theta);
+                    float size = 15.f + s.radius*2.8f;
+                    streak(p,size,alpha,s.tint,theta);
+                } else sparkle(p,s.radius*4.4f,alpha*.61f,s.tint,8.8f,theta);
+            }
+        }
     }
 }
 
@@ -1699,8 +2643,18 @@ static void buildCapAndIcicleBuffers(float ox, float oy, float ow, float oh) {
         static std::vector<int> distOcc;
         top.resize(n); hs.resize(n); occ.resize(n); distOcc.resize(n);
 
+        const HolidayCapVisual* borrowed=nullptr;
+        float residual=0.f;
+        if(H27.running()&&H27.age<HOLIDAY_LIFT_END) {
+            auto cv=H27.capVisuals.find(w.addr);
+            if(cv!=H27.capVisuals.end()&&cv->second.heights.size()==n&&
+               std::fabs(cv->second.origin-w.origin)<.1f&&std::fabs(cv->second.y-w.y)<.1f&&std::fabs(cv->second.w-w.w)<.1f) {
+                borrowed=&cv->second;residual=1.f-holidayEase(H27.age/HOLIDAY_LIFT_END);
+            }
+        }
+        auto height=[&](size_t i){return w.h_[i]+(borrowed?borrowed->heights[i]*residual:0.f);};
         for (size_t i = 0; i < n; ++i) {
-            float a = w.h_[i > 0 ? i - 1 : i], b = w.h_[i], c = w.h_[i + 1 < n ? i + 1 : i];
+            float a = height(i > 0 ? i - 1 : i), b = height(i), c = height(i + 1 < n ? i + 1 : i);
             float h = (a + 2 * b + c) * 0.25f;
             float cxw = w.origin + (i + 0.5f) * CELL;
             float relief = (vnoise(cxw * 0.09f, w.seed) - 0.5f) * std::min(h, 4.f) * 0.7f
@@ -1856,15 +2810,19 @@ static bool toggleExisting() {
 
 // ============================================================ main
 int main(int argc, char** argv) {
-    bool checkLayers = false, toggle = false, generic = false, checkNiri = false;
+    bool checkLayers = false, toggle = false, generic = false, checkNiri = false, holidayPreview = false;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--check")) checkNiri = true;
         else if (!strcmp(argv[i], "--check-layers")) checkLayers = true;
         else if (!strcmp(argv[i], "--toggle")) toggle = true;
         else if (!strcmp(argv[i], "--generic")) generic = true;
-        else if (!strcmp(argv[i], "--version")) { puts("hyprsnow 0.2.0"); return 0; }
-        else if (!strcmp(argv[i], "--help")) { puts("hyprsnow [--toggle] [--generic] [--check-layers] [--check] [--version]\nconfig: ~/.config/hyprsnow/hyprsnow.conf"); return 0; }
+        else if (!strcmp(argv[i], "--preview-new-year")) holidayPreview = true;
+        else if (!strcmp(argv[i], "--version")) { puts("hyprsnow 0.2.1"); return 0; }
+        else if (!strcmp(argv[i], "--help")) { puts("hyprsnow [--toggle] [--generic] [--check-layers] [--check] [--version] [--preview-new-year]\nconfig: ~/.config/hyprsnow/hyprsnow.conf"); return 0; }
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 2; }
+    }
+    if (holidayPreview && (toggle || checkLayers || checkNiri)) {
+        fprintf(stderr, "--preview-new-year is incompatible with --toggle, --check and --check-layers\n"); return 2;
     }
     if (envs("XDG_RUNTIME_DIR").empty()) { fprintf(stderr, "Missing XDG_RUNTIME_DIR\n"); return 1; }
     std::error_code ec;
@@ -1907,7 +2865,10 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (toggle && toggleExisting()) { unlink(pidPath().c_str()); return 0; }
-    if (!toggle && runningPid() > 0) return 0;
+    if (!toggle && runningPid() > 0) {
+        if (holidayPreview) { fprintf(stderr, "Preview needs its own inactive Wayland session; existing overlay left unchanged\n"); return 1; }
+        return 0;
+    }
     if (toggle) {
         pid_t ch = fork();
         if (ch < 0) return 1;
@@ -1919,7 +2880,8 @@ int main(int argc, char** argv) {
 
     { std::ofstream pf(pidPath()); pf << getpid(); }
     if (useNiri && haveNiri) {
-        execl(niri.c_str(), "hyprsnow-niri", nullptr);
+        if (holidayPreview) execl(niri.c_str(), "hyprsnow-niri", "--preview-new-year", nullptr);
+        else execl(niri.c_str(), "hyprsnow-niri", nullptr);
         perror("hyprsnow-niri");
         unlink(pidPath().c_str());
         return 1;
@@ -1948,6 +2910,8 @@ int main(int argc, char** argv) {
         generic = S.mons.empty();
     }
     fprintf(stderr, "hyprsnow: %s\n", generic ? "Wayland snowfall" : "Hyprland interactive");
+    H27.allowed = !generic || holidayPreview;
+    H27.preview = holidayPreview;
     // Layer-shell gives logical sizes but no global layout. Use a virtual row.
     auto refreshOutputs = [] {
         S.mons.clear();
@@ -2020,6 +2984,7 @@ int main(int argc, char** argv) {
         if (ifd >= 0 && (fds[3].revents & POLLIN)) {
             char b[4096]; while (read(ifd, b, sizeof b) > 0) {}
             loadConfig();
+            if (!cfg.holiday2027 && H27.running()) holidayFinish();
             recomputeWorldBounds();
             armTimer(anyActive());
         }
@@ -2051,7 +3016,7 @@ int main(int argc, char** argv) {
                 if (needClients) boostUntil = nowSec() + 1.1; // частый опрос геометрии во время анимаций окон
                 syncState(needMons, needClients, needLayers);
                 bool on = anyActive();
-                if (!on) renderAll(); // очистить буферы перед полной остановкой
+                if (!on) { if (H27.running()) holidayFinish(false); renderAll(); } // очистить буферы перед полной остановкой
                 armTimer(on);
                 if (on) last = nowSec();
             }
@@ -2076,10 +3041,10 @@ int main(int argc, char** argv) {
             // при низком fps (> 18 мс) делится на равные подшаги для стабильности.
             int sub = (dtr > 1.0 / 55.0) ? (int)std::ceil(dtr * 60.0) : 1;
             float subDt = (float)(dtr / (double)sub);
-            for (int s = 0; s < sub; ++s) step(subDt);
+            for (int s = 0; s < sub; ++s) { step(subDt); holidayUpdate(subDt); }
 
             renderAll();
-            if (!anyActive() && (generic || efd >= 0)) { S.ps.clear(); renderAll(); armTimer(false); }
+            if (!anyActive() && (generic || efd >= 0)) { if (H27.running()) holidayFinish(false); S.ps.clear(); renderAll(); armTimer(false); }
         }
     }
 

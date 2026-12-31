@@ -16,6 +16,14 @@ hyprsnow
 
 Press Ctrl+C to stop. For everyday use, launch **Hyprsnow** from the applications menu or bind `hyprsnow --toggle` to a shortcut. Launching it again turns the snow off. Use `sudo pacman -R hyprsnow-interactive` to uninstall the package.
 
+### Updating an existing installation
+
+Hyprsnow does not download or install updates on its own. Subscribe to releases on [GitHub](https://github.com/tocendence-source/hyprsnow/releases) if you want update notifications. Stop the running overlay from its existing terminal or with your existing toggle shortcut before replacing its executable.
+
+On Arch/CachyOS, download and extract the new release source, or update a clean Git checkout with `git pull --ff-only`. In the updated source directory, run `makepkg -si` again. If you built and installed manually, repeat the same build and installation commands (including `WITH_NIRI=1` if used). Restart the overlay and check `hyprsnow --version`. Your configuration stays in your home directory; there is no need to replace it.
+
+The [`aur/hyprsnow-interactive-git/PKGBUILD`](aur/hyprsnow-interactive-git/PKGBUILD) is a VCS package recipe in this repository; it is not itself a listing in the public AUR. It fetches the latest main branch on rebuild. The unrelated `hyprsnow` package in the public AUR is not this project.
+
 ### Other Linux distributions
 
 Install a C++20 compiler, GNU Make, pkg-config, Wayland development libraries and scanner, wayland-protocols, EGL and GLES development libraries. On Debian/Ubuntu:
@@ -64,6 +72,22 @@ bind = SUPER SHIFT, S, exec, hyprsnow --toggle
 
 For Sway, use `bindsym $mod+Shift+s exec hyprsnow --toggle`. In Plasma, add Hyprsnow to Autostart if you want snow at login.
 
+## Happy New Year 2027
+
+From December 31, 2026 through January 7, 2027 (inclusive, local time), all existing visible airborne snowflakes on one active display swirl into a crystalline **2027**. On Hyprland and Niri, exposed snow already resting on window tops joins the rising field as bounded, weighted crystals of real snow. Covered caps, icicles and other displays stay untouched. Where space permits, little ice-blue, champagne and rose fireworks rise on short comet trails as the digits sparkle. As the digits unwind into snowfall, some of the snow lands back on accessible window tops; without exposed surfaces it falls normally. The greeting lasts about 12 seconds and plays at most once per running instance, after a short snowfall warm-up. The fireworks are silent and the overlay stays click-through and respects fullscreen pause.
+
+On Hyprland, sweep the pointer through the digits to scatter the nearby crystals and watch them reform (`mouse = true` required). In Niri, nearby window movement can ripple through the digits instead, without tracking the pointer. Automatic greetings are disabled in generic mode.
+
+To disable the whole greeting or individual effects, set the corresponding option to `false` in `~/.config/hyprsnow/hyprsnow.conf` (or [the Niri TOML config](nirisnow/README.md#новый-год-2027)):
+
+~~~ini
+holiday_2027 = true        ; false: disable the greeting
+holiday_fireworks = true   ; false: no fireworks
+holiday_interaction = true ; false: no interactive scattering
+~~~
+
+To preview outside the date range, run `hyprsnow --preview-new-year` in a separate Wayland compositor without another Hyprsnow instance. Keep `holiday_2027 = true`. Stop the preview with Ctrl+C.
+
 ## Tune the snowfall
 
 From the source directory, copy the example once. Existing settings are preserved.
@@ -98,3 +122,15 @@ hyprsnow
 В Hyprland снег оседает на окнах и реагирует на курсор. Для KDE Plasma Wayland и Sway предусмотрен экспериментальный режим простого снегопада. На X11 программа не работает.
 
 Настройки лежат в [hyprsnow.conf](hyprsnow.conf). Скопируй файл в ~/.config/hyprsnow/ и меняй параметры без перезапуска. Для ноутбука попробуй 30 FPS и отключи реакцию на мышь.
+
+### Обновление
+
+Автообновления в программе нет. Закрой работающий снег (Ctrl+C в его терминале или уже настроенной клавишей переключения). Скачай новый исходный архив со [страницы релизов](https://github.com/tocendence-source/hyprsnow/releases) или обнови чистую копию Git через `git pull --ff-only`. Повтори установку: `makepkg -si` для Arch/CachyOS, либо те же команды сборки и установки для других систем. Запусти снег снова и проверь `hyprsnow --version`. Твои настройки останутся на месте. Пакет `hyprsnow` в публичном AUR относится к другому проекту; рецепт нашего `hyprsnow-interactive-git` пока находится в этом репозитории.
+
+## Новый год 2027
+
+С 31 декабря 2026 по 7 января 2027 включительно, по местному времени, все видимые летящие снежинки одного активного монитора закручиваются в вихрь и складываются в ледяные цифры **2027**. В Hyprland и Niri к ним присоединяется снег с открытых верхних границ окон: настоящие сугробы превращаются в ограниченное число снежных частиц. Перекрытый снег, сосульки и другие мониторы не затрагиваются. Там, где есть свободное место, рядом взлетают маленькие голубые, золотистые и розовые салюты с короткими шлейфами, без звука. При распаде цифр часть снега снова оседает на доступных верхних границах окон; если таких нет, снег падает как обычно. Анимация длится около 12 секунд и показывается не более одного раза за запуск после короткого накопления снега. Клики проходят сквозь снег, в полноэкранном режиме поздравление не показывается.
+
+В Hyprland проведи курсором по цифрам, чтобы рассыпать снежинки и посмотреть, как они собираются снова (`mouse = true`). В Niri цифры реагируют на движение окна рядом с ними, без отслеживания курсора. В режиме `--generic` автоматическое поздравление отключено.
+
+`holiday_2027 = false` отключает поздравление, `holiday_fireworks = false` отключает только снежные салюты, `holiday_interaction = false` отключает интерактив. Для просмотра вне праздничных дат запусти `hyprsnow --preview-new-year` в отдельном Wayland-сеансе, где Hyprsnow ещё не запущен, с `holiday_2027 = true`. Ctrl+C завершает просмотр. [Настройки Niri](nirisnow/README.md#новый-год-2027).
